@@ -1,0 +1,1095 @@
+local env = (getgenv and getgenv()) or _G
+if env.__ShootAimCleanup then
+	pcall(env.__ShootAimCleanup)
+end
+
+env.ShootAimHelper = true
+env.ShootAimMethod = "HumanoidRoot Lock"
+env.SnapDelayTime = 0.85
+env.SnapHoldTime = 0.45
+env.Mode360 = false
+env.OneshotIndicator = true
+env.OneshotRange = 90
+env.OneshotMaxHeightDiff = 4.0
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local Stats = game:GetService("Stats")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+
+local sin, cos, abs, clamp, min, max, pi, rad = math.sin, math.cos, math.abs, math.clamp, math.min, math.max, math.pi, math.rad
+local v3, cfNew, cfLook, cfAng = Vector3.new, CFrame.new, CFrame.lookAt, CFrame.Angles
+local clock = os.clock
+
+local CHANCE_ATTRS = { "Character", "Survivor", "EquippedSurvivor", "CharacterName", "Class" }
+local COL_GREEN = Color3.fromRGB(45, 255, 135)
+local COL_YELLOW = Color3.fromRGB(255, 200, 45)
+local COL_LOCKED = Color3.fromRGB(255, 35, 90)
+local COL_CORE = Color3.fromRGB(240, 255, 250)
+
+local ROT_Z90 = cfAng(0, 0, rad(90))
+local ROT_Y90 = cfAng(0, pi * 0.5, 0)
+local CHEV_L_ANG = cfAng(0, rad(32), 0)
+local CHEV_R_ANG = cfAng(0, rad(-32), 0)
+
+local T_BG_OFF = Color3.fromRGB(12, 16, 24)
+local T_BG_ON = Color3.fromRGB(28, 10, 20)
+local T_ACC_OFF = Color3.fromRGB(45, 255, 165)
+local T_ACC_ON = Color3.fromRGB(255, 40, 100)
+local T_TRK_OFF = Color3.fromRGB(24, 32, 46)
+local T_TRK_ON = Color3.fromRGB(140, 22, 58)
+
+local GRAD_OFF = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, T_ACC_OFF),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(35, 185, 255)),
+	ColorSequenceKeypoint.new(1, T_ACC_OFF),
+})
+local GRAD_ON = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, T_ACC_ON),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 145, 45)),
+	ColorSequenceKeypoint.new(1, T_ACC_ON),
+})
+
+local conns, loopConns, aimGunAnims = {}, {}, {}
+local tracker = {
+	target = nil,
+	lastPos = nil,
+	vel = Vector3.zero,
+	coherence = 1,
+	predPos = Vector3.zero,
+	valid = false,
+}
+
+local isSnapping, isActiveChance, indHidden, lastRoleCheck = false, false, true, 0
+local savedHum, savedAutoRotate = nil, nil
+local pingItem, cachedPing, nextPingAt = nil, 0.06, 0
+
+local function clearConns(tbl)
+	for i = #tbl, 1, -1 do
+		local c = tbl[i]
+		tbl[i] = nil
+		if c and c.Connected then
+			c:Disconnect()
+		end
+	end
+end
+
+local function restoreAutoRotate()
+	if savedHum and savedAutoRotate ~= nil then
+		pcall(function()
+			if savedHum.Parent then
+				savedHum.AutoRotate = savedAutoRotate
+			end
+		end)
+	end
+	savedHum = nil
+	savedAutoRotate = nil
+end
+
+local function getPing(now)
+	if now < nextPingAt then
+		return cachedPing
+	end
+	nextPingAt = now + 0.5
+	if not pingItem then
+		local net = Stats:FindFirstChild("Network")
+		local ssi = net and net:FindFirstChild("ServerStatsItem")
+		pingItem = ssi and ssi:FindFirstChild("Data Ping")
+	end
+	if pingItem then
+		local ok, val = pcall(pingItem.GetValue, pingItem)
+		if ok and type(val) == "number" and val > 0 then
+			cachedPing = clamp(val * 0.001, 0, 0.25)
+			return cachedPing
+		end
+	end
+	local ok, p = pcall(LocalPlayer.GetNetworkPing, LocalPlayer)
+	if ok and type(p) == "number" and p > 0 then
+		cachedPing = clamp(p, 0, 0.25)
+	end
+	return cachedPing
+end
+
+local function normalizeAnimId(id)
+	if not id then
+		return nil
+	end
+	local s = tostring(id)
+	return s:match("%d+") or s
+end
+
+local function hasChanceAttr(inst)
+	if not inst then
+		return false
+	end
+	for i = 1, #CHANCE_ATTRS do
+		local v = inst:GetAttribute(CHANCE_ATTRS[i])
+		if type(v) == "string" and v:lower():find("chance", 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function isChanceSurvivor()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not (char and hum and hum.Health > 0 and char:FindFirstChild("HumanoidRootPart")) then
+		return false
+	end
+
+	local pf = workspace:FindFirstChild("Players")
+	local sf = pf and pf:FindFirstChild("Survivors")
+	local kf = pf and pf:FindFirstChild("Killers")
+	if kf and char:IsDescendantOf(kf) then
+		return false
+	end
+	if sf then
+		if not char:IsDescendantOf(sf) then
+			return false
+		end
+	else
+		local teamName = LocalPlayer.Team and LocalPlayer.Team.Name:lower() or ""
+		local roleAttr = tostring(LocalPlayer:GetAttribute("Role") or char:GetAttribute("Role") or ""):lower()
+		if not (teamName:find("survivor", 1, true) or roleAttr == "survivor") then
+			return false
+		end
+	end
+
+	if char.Name:lower():find("chance", 1, true) or hasChanceAttr(char) or hasChanceAttr(LocalPlayer) then
+		return true
+	end
+
+	local pd = LocalPlayer:FindFirstChild("PlayerData")
+	local eq = pd and pd:FindFirstChild("Equipped")
+	local sv = eq and eq:FindFirstChild("Survivor")
+	if sv and sv:IsA("StringValue") and sv.Value:lower():find("chance", 1, true) then
+		return true
+	end
+
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local ui = pg and pg:FindFirstChild("MainUI")
+	local ac = ui and ui:FindFirstChild("AbilityContainer")
+	if ac then
+		for _, c in ipairs(ac:GetChildren()) do
+			local n = c.Name:lower()
+			if n:find("oneshot", 1, true) or n:find("coinflip", 1, true) or n:find("hatfix", 1, true) or n:find("reroll", 1, true) then
+				return true
+			end
+		end
+	end
+
+	local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+	for _, box in ipairs({ char, bp }) do
+		if box then
+			for _, it in ipairs(box:GetChildren()) do
+				local n = it.Name:lower()
+				if n:find("flintlock", 1, true) or n:find("oneshot", 1, true) or n:find("coinflip", 1, true) then
+					return true
+				end
+			end
+		end
+	end
+
+	return false
+end
+
+local guiParent = (gethui and gethui()) or CoreGui
+local oldGui = guiParent:FindFirstChild("ShootModeUI")
+if oldGui then
+	oldGui:Destroy()
+end
+
+local sg = Instance.new("ScreenGui")
+sg.Name, sg.ResetOnSpawn, sg.Enabled, sg.IgnoreGuiInset, sg.Parent = "ShootModeUI", false, false, true, guiParent
+
+local holder = Instance.new("Frame")
+holder.Name = "ModeHolder"
+holder.Size = UDim2.fromOffset(196, 48)
+holder.Position = UDim2.new(0.5, -98, 0.08, 0)
+holder.BackgroundTransparency = 1
+holder.Parent = sg
+
+local holderScale = Instance.new("UIScale")
+holderScale.Scale = 1
+holderScale.Parent = holder
+
+local aura = Instance.new("Frame")
+aura.Size = UDim2.new(1, 10, 1, 10)
+aura.Position = UDim2.fromOffset(-5, -5)
+aura.BackgroundColor3 = T_ACC_OFF
+aura.BackgroundTransparency = 0.82
+aura.BorderSizePixel = 0
+aura.ZIndex = 0
+aura.Parent = holder
+Instance.new("UICorner", aura).CornerRadius = UDim.new(1, 0)
+
+local pill = Instance.new("TextButton")
+pill.Size = UDim2.fromScale(1, 1)
+pill.BackgroundColor3 = T_BG_OFF
+pill.BackgroundTransparency = 0.06
+pill.Text = ""
+pill.AutoButtonColor = false
+pill.ClipsDescendants = true
+pill.ZIndex = 1
+pill.Parent = holder
+Instance.new("UICorner", pill).CornerRadius = UDim.new(1, 0)
+
+local pillStroke = Instance.new("UIStroke")
+pillStroke.Thickness = 2.2
+pillStroke.Color = Color3.new(1, 1, 1)
+pillStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+pillStroke.Parent = pill
+
+local strokeGrad = Instance.new("UIGradient")
+strokeGrad.Color = GRAD_OFF
+strokeGrad.Parent = pillStroke
+
+local bgGrad = Instance.new("UIGradient")
+bgGrad.Rotation = 90
+bgGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 255, 255)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(150, 165, 190)),
+})
+bgGrad.Parent = pill
+
+local shimmer = Instance.new("Frame")
+shimmer.Size = UDim2.new(1.5, 0, 1.5, 0)
+shimmer.Position = UDim2.fromScale(-0.25, -0.25)
+shimmer.BackgroundColor3 = Color3.new(1, 1, 1)
+shimmer.BackgroundTransparency = 0.88
+shimmer.BorderSizePixel = 0
+shimmer.ZIndex = 2
+shimmer.Parent = pill
+
+local shimmerGrad = Instance.new("UIGradient")
+shimmerGrad.Rotation = 25
+shimmerGrad.Transparency = NumberSequence.new({
+	NumberSequenceKeypoint.new(0, 1),
+	NumberSequenceKeypoint.new(0.42, 1),
+	NumberSequenceKeypoint.new(0.5, 0.25),
+	NumberSequenceKeypoint.new(0.58, 1),
+	NumberSequenceKeypoint.new(1, 1),
+})
+shimmerGrad.Parent = shimmer
+
+local ripple = Instance.new("Frame")
+ripple.AnchorPoint = Vector2.new(0.5, 0.5)
+ripple.Position = UDim2.fromScale(0.5, 0.5)
+ripple.Size = UDim2.fromOffset(10, 10)
+ripple.BackgroundTransparency = 1
+ripple.ZIndex = 4
+ripple.Parent = pill
+Instance.new("UICorner", ripple).CornerRadius = UDim.new(1, 0)
+
+local rippleStroke = Instance.new("UIStroke")
+rippleStroke.Thickness = 2.5
+rippleStroke.Color = T_ACC_OFF
+rippleStroke.Transparency = 1
+rippleStroke.Parent = ripple
+
+local iconWrap = Instance.new("Frame")
+iconWrap.Size = UDim2.fromOffset(26, 26)
+iconWrap.Position = UDim2.new(0, 11, 0.5, -13)
+iconWrap.BackgroundColor3 = T_ACC_OFF
+iconWrap.BackgroundTransparency = 0.86
+iconWrap.BorderSizePixel = 0
+iconWrap.ZIndex = 3
+iconWrap.Parent = pill
+Instance.new("UICorner", iconWrap).CornerRadius = UDim.new(1, 0)
+
+local iconRing = Instance.new("Frame")
+iconRing.AnchorPoint = Vector2.new(0.5, 0.5)
+iconRing.Position = UDim2.fromScale(0.5, 0.5)
+iconRing.Size = UDim2.fromOffset(20, 20)
+iconRing.BackgroundTransparency = 1
+iconRing.ZIndex = 3
+iconRing.Parent = iconWrap
+Instance.new("UICorner", iconRing).CornerRadius = UDim.new(1, 0)
+
+local iconRingStroke = Instance.new("UIStroke")
+iconRingStroke.Thickness = 1.6
+iconRingStroke.Color = Color3.new(1, 1, 1)
+iconRingStroke.Parent = iconRing
+
+local iconRingGrad = Instance.new("UIGradient")
+iconRingGrad.Color = GRAD_OFF
+iconRingGrad.Transparency = NumberSequence.new({
+	NumberSequenceKeypoint.new(0, 0),
+	NumberSequenceKeypoint.new(0.35, 0.85),
+	NumberSequenceKeypoint.new(0.5, 0),
+	NumberSequenceKeypoint.new(0.85, 0.85),
+	NumberSequenceKeypoint.new(1, 0),
+})
+iconRingGrad.Parent = iconRingStroke
+
+local iconCore = Instance.new("Frame")
+iconCore.AnchorPoint = Vector2.new(0.5, 0.5)
+iconCore.Position = UDim2.fromScale(0.5, 0.5)
+iconCore.Size = UDim2.fromOffset(7, 7)
+iconCore.BackgroundColor3 = T_ACC_OFF
+iconCore.BorderSizePixel = 0
+iconCore.ZIndex = 4
+iconCore.Parent = iconWrap
+Instance.new("UICorner", iconCore).CornerRadius = UDim.new(1, 0)
+
+local titleLbl = Instance.new("TextLabel")
+titleLbl.Size = UDim2.new(0, 96, 0, 19)
+titleLbl.Position = UDim2.new(0, 44, 0, 7)
+titleLbl.BackgroundTransparency = 1
+titleLbl.Font = Enum.Font.GothamBlack
+titleLbl.TextSize = 14
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.TextColor3 = Color3.fromRGB(245, 250, 255)
+titleLbl.Text = "NORMAL"
+titleLbl.ZIndex = 3
+titleLbl.Parent = pill
+
+local subLbl = Instance.new("TextLabel")
+subLbl.Size = UDim2.new(0, 96, 0, 14)
+subLbl.Position = UDim2.new(0, 44, 0, 25)
+subLbl.BackgroundTransparency = 1
+subLbl.Font = Enum.Font.GothamBold
+subLbl.TextSize = 10
+subLbl.TextXAlignment = Enum.TextXAlignment.Left
+subLbl.TextColor3 = T_ACC_OFF
+subLbl.Text = "Legit Mode"
+subLbl.ZIndex = 3
+subLbl.Parent = pill
+
+local eqBars = {}
+for i = 1, 3 do
+	local bar = Instance.new("Frame")
+	bar.AnchorPoint = Vector2.new(0, 1)
+	bar.Size = UDim2.fromOffset(3, 5)
+	bar.Position = UDim2.new(1, -64 + (i - 1) * 5, 1, -7)
+	bar.BackgroundColor3 = T_ACC_OFF
+	bar.BackgroundTransparency = 0.25
+	bar.BorderSizePixel = 0
+	bar.ZIndex = 3
+	bar.Parent = pill
+	Instance.new("UICorner", bar).CornerRadius = UDim.new(1, 0)
+	eqBars[i] = bar
+end
+
+local track = Instance.new("Frame")
+track.Size = UDim2.fromOffset(44, 24)
+track.Position = UDim2.new(1, -54, 0.5, -12)
+track.BackgroundColor3 = T_TRK_OFF
+track.BorderSizePixel = 0
+track.ZIndex = 3
+track.Parent = pill
+Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+local trackStroke = Instance.new("UIStroke")
+trackStroke.Thickness = 1.4
+trackStroke.Color = T_ACC_OFF
+trackStroke.Transparency = 0.35
+trackStroke.Parent = track
+
+local knob = Instance.new("Frame")
+knob.Size = UDim2.fromOffset(18, 18)
+knob.Position = UDim2.new(0, 3, 0.5, -9)
+knob.BackgroundColor3 = COL_CORE
+knob.BorderSizePixel = 0
+knob.ZIndex = 4
+knob.Parent = track
+Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+local knobDot = Instance.new("Frame")
+knobDot.AnchorPoint = Vector2.new(0.5, 0.5)
+knobDot.Position = UDim2.fromScale(0.5, 0.5)
+knobDot.Size = UDim2.fromOffset(6, 6)
+knobDot.BackgroundColor3 = T_ACC_OFF
+knobDot.BorderSizePixel = 0
+knobDot.ZIndex = 5
+knobDot.Parent = knob
+Instance.new("UICorner", knobDot).CornerRadius = UDim.new(1, 0)
+
+local tiSmooth = TweenInfo.new(0.24, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local tiBounce = TweenInfo.new(0.30, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+local tiTap = TweenInfo.new(0.09, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local tiRipple = TweenInfo.new(0.38, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
+
+local function updateToggleVisual(on)
+	local acc = on and T_ACC_ON or T_ACC_OFF
+	local grad = on and GRAD_ON or GRAD_OFF
+	strokeGrad.Color = grad
+	iconRingGrad.Color = grad
+	titleLbl.Text = on and "360° SPIN" or "NORMAL"
+	subLbl.Text = on and "Try Hard mode" or "Legit Mode"
+
+	TweenService:Create(pill, tiSmooth, { BackgroundColor3 = on and T_BG_ON or T_BG_OFF }):Play()
+	TweenService:Create(aura, tiSmooth, { BackgroundColor3 = acc }):Play()
+	TweenService:Create(iconWrap, tiSmooth, { BackgroundColor3 = acc }):Play()
+	TweenService:Create(iconCore, tiSmooth, { BackgroundColor3 = acc }):Play()
+	TweenService:Create(subLbl, tiSmooth, { TextColor3 = acc }):Play()
+	TweenService:Create(track, tiSmooth, { BackgroundColor3 = on and T_TRK_ON or T_TRK_OFF }):Play()
+	TweenService:Create(trackStroke, tiSmooth, { Color = acc }):Play()
+	TweenService:Create(knobDot, tiSmooth, { BackgroundColor3 = acc }):Play()
+	TweenService:Create(knob, tiBounce, { Position = on and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9) }):Play()
+	for i = 1, 3 do
+		TweenService:Create(eqBars[i], tiSmooth, { BackgroundColor3 = acc }):Play()
+	end
+
+	ripple.Size = UDim2.fromOffset(18, 18)
+	rippleStroke.Color = acc
+	rippleStroke.Transparency = 0.15
+	TweenService:Create(ripple, tiRipple, { Size = UDim2.fromOffset(220, 220) }):Play()
+	TweenService:Create(rippleStroke, tiRipple, { Transparency = 1 }):Play()
+end
+
+local dragInput, dragStart, startPos, moved = nil, nil, nil, false
+conns[#conns + 1] = pill.InputBegan:Connect(function(input)
+	if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+		return
+	end
+	dragInput, dragStart, startPos, moved = input, input.Position, holder.Position, false
+	TweenService:Create(holderScale, tiTap, { Scale = 0.93 }):Play()
+end)
+
+conns[#conns + 1] = UserInputService.InputChanged:Connect(function(input)
+	if not dragInput then
+		return
+	end
+	local isMatch = (input == dragInput)
+		or (dragInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement)
+	if not isMatch then
+		return
+	end
+	local delta = input.Position - dragStart
+	if delta.Magnitude >= 8 then
+		moved = true
+	end
+	if moved then
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+		local nx = clamp(startPos.X.Offset + delta.X, -vp.X * 0.5 + 8, vp.X * 0.5 - holder.AbsoluteSize.X - 8)
+		local ny = clamp(startPos.Y.Offset + delta.Y, -vp.Y * 0.08 + 8, vp.Y * 0.92 - holder.AbsoluteSize.Y - 8)
+		holder.Position = UDim2.new(startPos.X.Scale, nx, startPos.Y.Scale, ny)
+	end
+end)
+
+conns[#conns + 1] = UserInputService.InputEnded:Connect(function(input)
+	if input ~= dragInput then
+		return
+	end
+	dragInput = nil
+	TweenService:Create(holderScale, tiBounce, { Scale = 1 }):Play()
+	if not moved then
+		env.Mode360 = not env.Mode360
+		updateToggleVisual(env.Mode360)
+	end
+end)
+
+local indFolder = Instance.new("Folder")
+indFolder.Name, indFolder.Parent = "__ChanceOneshotIndicator", workspace.CurrentCamera or workspace
+local allParts = {}
+
+local function makePart(name, size, shape, mat)
+	local p = Instance.new("Part")
+	p.Name, p.Size, p.Anchored = name, size, true
+	p.CanCollide, p.CanQuery, p.CanTouch, p.CastShadow = false, false, false, false
+	p.Material, p.Transparency, p.Parent = mat or Enum.Material.Neon, 1, indFolder
+	if shape then
+		p.Shape = shape
+	end
+	allParts[#allParts + 1] = p
+	return p
+end
+
+local beamPart = makePart("ShotPath", v3(1.8, 0.05, 1))
+local coreBeam = makePart("CoreBeam", v3(0.24, 0.14, 1))
+local railLeft = makePart("RailLeft", v3(0.09, 0.09, 1))
+local railRight = makePart("RailRight", v3(0.09, 0.09, 1))
+
+local ORIGIN_SEGS = 6
+local originSegs = {}
+for i = 1, ORIGIN_SEGS do
+	originSegs[i] = makePart("OriginSeg_" .. i, v3(0.09, 0.08, 0.55))
+end
+
+local CHEV_COUNT = 5
+local chevLeft, chevRight = {}, {}
+for i = 1, CHEV_COUNT do
+	chevLeft[i] = makePart("ChevL_" .. i, v3(0.11, 0.09, 0.95))
+	chevRight[i] = makePart("ChevR_" .. i, v3(0.11, 0.09, 0.95))
+end
+
+local HELIX_COUNT = 6
+local helixA, helixB = {}, {}
+for i = 1, HELIX_COUNT do
+	helixA[i] = makePart("HelixA_" .. i, v3(0.22, 0.22, 0.22), Enum.PartType.Ball)
+	helixB[i] = makePart("HelixB_" .. i, v3(0.22, 0.22, 0.22), Enum.PartType.Ball)
+end
+
+local endMarker = makePart("ShotEnd", v3(0.07, 2.2, 2.2), Enum.PartType.Cylinder)
+local holoPillar = makePart("HoloPillar", v3(5.5, 4.4, 4.4), Enum.PartType.Cylinder, Enum.Material.ForceField)
+local scanRing = makePart("ScanRing", v3(0.10, 4.8, 4.8), Enum.PartType.Cylinder)
+
+local OUTER_SEGS, INNER_SEGS = 8, 6
+local outerRing, innerRing = {}, {}
+for i = 1, OUTER_SEGS do
+	outerRing[i] = makePart("OuterRing_" .. i, v3(0.13, 0.09, 1.35))
+end
+for i = 1, INNER_SEGS do
+	innerRing[i] = makePart("InnerRing_" .. i, v3(0.10, 0.08, 0.85))
+end
+
+local crossTicks = {}
+for i = 1, 4 do
+	crossTicks[i] = makePart("CrossTick_" .. i, v3(0.15, 0.11, 1.15))
+end
+
+local ORBIT_COUNT = 4
+local orbitShards = {}
+for i = 1, ORBIT_COUNT do
+	orbitShards[i] = makePart("OrbitShard_" .. i, v3(0.28, 0.55, 0.28))
+end
+
+local function hideIndicator()
+	if indHidden then
+		return
+	end
+	indHidden = true
+	for i = 1, #allParts do
+		allParts[i].Transparency = 1
+	end
+end
+
+env.__ShootAimCleanup = function()
+	isSnapping, isActiveChance = false, false
+	restoreAutoRotate()
+	clearConns(loopConns)
+	clearConns(conns)
+	if sg then
+		sg:Destroy()
+	end
+	if indFolder then
+		indFolder:Destroy()
+	end
+end
+
+local function scanConfigForAim(root)
+	if not root then
+		return
+	end
+	for _, d in ipairs(root:GetDescendants()) do
+		if d:IsA("ModuleScript") and d.Name:find("Config", 1, true) then
+			local ok, cfg = pcall(require, d)
+			if ok and type(cfg) == "table" and type(cfg.Animations) == "table" then
+				for k, v in pairs(cfg.Animations) do
+					local kl = tostring(k):lower()
+					if kl:find("aim", 1, true) or kl:find("shoot", 1, true) then
+						local norm = normalizeAnimId(v)
+						if norm then
+							aimGunAnims[norm] = true
+						end
+					end
+				end
+			end
+		elseif d:IsA("Animation") then
+			local n = d.Name:lower()
+			if n:find("aimgun", 1, true) or (n:find("aim", 1, true) and n:find("gun", 1, true)) then
+				local norm = normalizeAnimId(d.AnimationId)
+				if norm then
+					aimGunAnims[norm] = true
+				end
+			end
+		end
+	end
+end
+
+pcall(function()
+	local assets = ReplicatedStorage:FindFirstChild("Assets")
+	if not assets then
+		return
+	end
+	local surv = assets:FindFirstChild("Survivors")
+	if surv then
+		scanConfigForAim(surv:FindFirstChild("Chance"))
+	end
+	local skins = assets:FindFirstChild("Skins")
+	if skins and skins:FindFirstChild("Survivors") then
+		scanConfigForAim(skins.Survivors:FindFirstChild("Chance"))
+	end
+end)
+
+local function getClosestKiller(hrp, maxRange)
+	local bestDist, tModel, tHrp, tHum = maxRange or 125, nil, nil, nil
+	local pf = workspace:FindFirstChild("Players")
+	local kf = pf and pf:FindFirstChild("Killers")
+	local origin = hrp.Position
+
+	local function check(k)
+		if not (k and k:IsA("Model") and k ~= LocalPlayer.Character) then
+			return
+		end
+		local kHrp = k:FindFirstChild("HumanoidRootPart") or k.PrimaryPart
+		local kHum = k:FindFirstChildOfClass("Humanoid")
+		if kHrp and kHrp:IsA("BasePart") and (not kHum or kHum.Health > 0) then
+			local d = (kHrp.Position - origin).Magnitude
+			if d < bestDist then
+				bestDist, tModel, tHrp, tHum = d, k, kHrp, kHum
+			end
+		end
+	end
+
+	if kf then
+		for _, k in ipairs(kf:GetChildren()) do
+			check(k)
+		end
+	else
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer and plr.Character and (
+				(plr.Team and plr.Team.Name:lower():find("killer", 1, true))
+				or plr:GetAttribute("Role") == "Killer"
+				or plr.Character:GetAttribute("Role") == "Killer"
+			) then
+				check(plr.Character)
+			end
+		end
+	end
+
+	return tModel, tHrp, tHum
+end
+
+local function updatePrediction(hrp, tModel, tHrp, tHum, dt)
+	local tPos = tHrp.Position
+	local dist = (tPos - hrp.Position).Magnitude
+	local safeDt = clamp(dt or 0.016, 0.005, 0.1)
+
+	if tracker.target ~= tModel then
+		tracker.target = tModel
+		tracker.lastPos = tPos
+		tracker.vel = Vector3.zero
+		tracker.coherence = 1
+		tracker.predPos = tPos
+	end
+
+	-- Fallback via delta de posicao (resolve Stalker em WallGrab / CFrame-driven movement)
+	local deltaVel = Vector3.zero
+	if tracker.lastPos then
+		local dp = (tPos - tracker.lastPos) / safeDt
+		deltaVel = v3(dp.X, 0, dp.Z)
+		if deltaVel.Magnitude > 160 then
+			deltaVel = Vector3.zero
+		end
+	end
+	tracker.lastPos = tPos
+
+	local pVel = tHrp.AssemblyLinearVelocity
+	local flatPhys = v3(pVel.X, 0, pVel.Z)
+	local moveVel = tHum and v3(tHum.MoveDirection.X, 0, tHum.MoveDirection.Z) * tHum.WalkSpeed or Vector3.zero
+
+	local rawVel
+	if flatPhys.Magnitude > 2.0 then
+		rawVel = (flatPhys.Magnitude > moveVel.Magnitude * 1.25) and flatPhys or (flatPhys * 0.65 + moveVel * 0.35)
+	elseif deltaVel.Magnitude > 2.0 then
+		rawVel = deltaVel
+	else
+		rawVel = moveVel
+	end
+
+	if rawVel.Magnitude < 0.8 then
+		tracker.vel = Vector3.zero
+		tracker.coherence = 1
+		tracker.predPos = tPos
+		tracker.valid = true
+		return
+	end
+
+	if rawVel.Magnitude > 2 and tracker.vel.Magnitude > 2 then
+		local targetCoh = clamp((rawVel.Unit:Dot(tracker.vel.Unit) + 1) * 0.5, 0.2, 1)
+		tracker.coherence += (targetCoh - tracker.coherence) * clamp(safeDt * 14, 0, 1)
+	else
+		tracker.coherence = clamp(tracker.coherence + safeDt * 3, 0.3, 1)
+	end
+
+	tracker.vel = tracker.vel:Lerp(rawVel, clamp(safeDt * (tracker.coherence < 0.5 and 8 or 15), 0.08, 1))
+
+	-- Calibrado para hitscan/tiro rapido + ping (evita overshoot contra Stalker SprintSpeed 28 / WallGrab 150)
+	local ping = getPing(clock())
+	local leadTime = clamp((ping * 0.55) + 0.06 + (dist / 260), 0.04, 0.36)
+	local closeScale = dist <= 16 and clamp((dist - 1) / 15, 0.15, 1) or 1
+	local blendVel = tracker.vel:Lerp(rawVel, tracker.coherence * 0.35)
+	local offset = blendVel * (leadTime * (0.45 + tracker.coherence * 0.55) * closeScale)
+
+	local maxOffset = clamp(dist * 0.25, 0.5, 9.5)
+	if offset.Magnitude > maxOffset then
+		offset = offset.Unit * maxOffset
+	end
+
+	tracker.predPos = tPos + offset
+	tracker.valid = true
+end
+
+local function applySnap(hrp, cam, pos, spinAngle)
+	local flat = v3(pos.X - hrp.Position.X, 0, pos.Z - hrp.Position.Z)
+	if flat.Magnitude <= 0.001 then
+		return
+	end
+
+	local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
+	if hum and savedHum ~= hum then
+		restoreAutoRotate()
+		savedHum = hum
+		savedAutoRotate = hum.AutoRotate
+		hum.AutoRotate = false
+	end
+
+	local targetCF = cfLook(hrp.Position, hrp.Position + flat.Unit)
+	if spinAngle and spinAngle > 0 then
+		targetCF *= cfAng(0, spinAngle, 0)
+	end
+	hrp.CFrame = targetCF
+
+	if env.ShootAimMethod == "HumanoidRoot Lock + Camera Lock" and cam then
+		cam.CFrame = cfLook(cam.CFrame.Position, pos)
+	end
+end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+rayParams.RespectCanCollide = true
+
+local function hasClearShot(origin, destination, filterList)
+	rayParams.FilterDescendantsInstances = filterList
+	local delta = destination - origin
+	local dist = delta.Magnitude
+	if dist < 0.5 then
+		return true
+	end
+	local dir = delta / dist
+	local cur = origin
+	local rem = dist
+	for _ = 1, 5 do
+		local hit = workspace:Raycast(cur, dir * rem, rayParams)
+		if not hit then
+			return true
+		end
+		local part = hit.Instance
+		if part and part:IsA("BasePart") and (part.Transparency >= 0.85 or not part.CanCollide) then
+			local step = (hit.Position - cur).Magnitude + 0.15
+			rem -= step
+			if rem <= 0.25 then
+				return true
+			end
+			cur = hit.Position + dir * 0.15
+		else
+			return false
+		end
+	end
+	return false
+end
+
+conns[#conns + 1] = RunService.RenderStepped:Connect(function()
+	local now = clock()
+	if now - lastRoleCheck >= 0.25 then
+		lastRoleCheck = now
+		isActiveChance = isChanceSurvivor()
+		sg.Enabled = isActiveChance
+	end
+	if not isActiveChance then
+		return hideIndicator()
+	end
+
+	local fast = env.Mode360
+	strokeGrad.Rotation = (now * (fast and 200 or 80)) % 360
+	iconRing.Rotation = (now * (fast and -260 or -90)) % 360
+	shimmerGrad.Offset = Vector2.new(((now * (fast and 0.95 or 0.42)) % 2.2) - 1.1, 0)
+	local breath = 0.5 + 0.5 * sin(now * (fast and 9 or 3.5))
+	aura.BackgroundTransparency = (fast and 0.72 or 0.80) + breath * 0.14
+	iconCore.Size = UDim2.fromOffset(6 + breath * 2.5, 6 + breath * 2.5)
+	for i = 1, 3 do
+		local h = 4 + (0.5 + 0.5 * sin(now * (fast and 12 or 5) + i * 1.4)) * (fast and 10 or 6)
+		eqBars[i].Size = UDim2.fromOffset(3, h)
+	end
+
+	if not env.OneshotIndicator then
+		return hideIndicator()
+	end
+
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not (hrp and hum and hum.Health > 0) then
+		return hideIndicator()
+	end
+
+	local range = env.OneshotRange or 90
+	local tModel, tHrp, tHum = getClosestKiller(hrp, range)
+	if not tHrp then
+		return hideIndicator()
+	end
+
+	local origin = hrp.Position
+	local aimPos = (isSnapping and tracker.valid) and tracker.predPos or tHrp.Position
+	local targetY = tHrp.Position.Y
+
+	if not hasClearShot(origin, v3(aimPos.X, targetY, aimPos.Z), { char, tModel, indFolder }) then
+		return hideIndicator()
+	end
+
+	local startFootOffset = (hum.HipHeight > 0) and (hum.HipHeight + hrp.Size.Y * 0.5) or 2.5
+	local targetFootOffset = (tHum and tHum.HipHeight > 0) and (tHum.HipHeight + tHrp.Size.Y * 0.5) or 2.5
+	local startPos = v3(origin.X, origin.Y - startFootOffset + 0.15, origin.Z)
+	local endPos = v3(aimPos.X, targetY - targetFootOffset + 0.15, aimPos.Z)
+	local delta3D = endPos - startPos
+	local len = delta3D.Magnitude
+	if len < 0.2 or len > range then
+		return hideIndicator()
+	end
+
+	indHidden = false
+	local cam = workspace.CurrentCamera
+	if cam and indFolder.Parent ~= cam then
+		indFolder.Parent = cam
+	end
+
+	local high = abs(targetY - origin.Y) > (env.OneshotMaxHeightDiff or 4.0)
+	local col = isSnapping and COL_LOCKED or (high and COL_YELLOW or COL_GREEN)
+	local brightCol = COL_CORE:Lerp(col, 0.32)
+	local dir = delta3D / len
+	local midCF = cfLook(startPos + dir * (len * 0.5), endPos)
+	local rightVec = midCF.RightVector
+	local upVec = midCF.UpVector
+	local pulse = 0.5 + 0.5 * sin(now * (isSnapping and 16 or 5.5))
+	local laneHalfW = isSnapping and 0.68 or 0.96
+
+	beamPart.Size = v3(laneHalfW * 2, 0.05, len)
+	beamPart.CFrame = midCF
+	beamPart.Color = col
+	beamPart.Transparency = 0.72 - pulse * 0.14
+
+	coreBeam.Size = v3((isSnapping and 0.28 or 0.18) + pulse * 0.05, 0.12, len)
+	coreBeam.CFrame = midCF + upVec * 0.05
+	coreBeam.Color = brightCol
+	coreBeam.Transparency = 0.08
+
+	railLeft.Size = v3(0.08, 0.09, len)
+	railLeft.CFrame = midCF - rightVec * laneHalfW
+	railLeft.Color, railLeft.Transparency = col, 0.20
+
+	railRight.Size = v3(0.08, 0.09, len)
+	railRight.CFrame = midCF + rightVec * laneHalfW
+	railRight.Color, railRight.Transparency = col, 0.20
+
+	local origRad = 1.35 + pulse * 0.12
+	local origAng = -now * (isSnapping and 4.0 or 1.6)
+	local origCenter = startPos + v3(0, 0.06, 0)
+	for i = 1, ORIGIN_SEGS do
+		local a = origAng + (i - 1) * (pi * 2 / ORIGIN_SEGS)
+		local seg = originSegs[i]
+		seg.CFrame = cfLook(origCenter + v3(cos(a) * origRad, 0, sin(a) * origRad), origCenter) * ROT_Y90
+		seg.Color, seg.Transparency = col, 0.22
+	end
+
+	local chevSpeed = isSnapping and 2.1 or 0.95
+	local wingLen = laneHalfW * 0.95
+	for i = 1, CHEV_COUNT do
+		local t = (now * chevSpeed + (i - 1) / CHEV_COUNT) % 1
+		local cPos = startPos + dir * (t * len) + upVec * 0.08
+		local cCF = cfLook(cPos, cPos + dir)
+		local tr = clamp(1 - sin(t * pi) * 0.88, 0.12, 1)
+		local cL, cR = chevLeft[i], chevRight[i]
+		cL.Size = v3(0.10, 0.08, wingLen)
+		cR.Size = v3(0.10, 0.08, wingLen)
+		cL.CFrame = cCF * cfNew(-wingLen * 0.34, 0, 0.22) * CHEV_L_ANG
+		cR.CFrame = cCF * cfNew(wingLen * 0.34, 0, 0.22) * CHEV_R_ANG
+		cL.Color, cR.Color = brightCol, brightCol
+		cL.Transparency, cR.Transparency = tr, tr
+	end
+
+	local helixSpeed = isSnapping and 1.6 or 0.75
+	local helixRad = isSnapping and 0.42 or 0.62
+	for i = 1, HELIX_COUNT do
+		local t = (now * helixSpeed + (i - 1) / HELIX_COUNT) % 1
+		local basePos = startPos + dir * (t * len)
+		local spin = t * pi * 6 + now * 4.5
+		local tr = clamp(1 - sin(t * pi) * 0.85, 0.15, 1)
+		local offX = cos(spin) * helixRad
+		local offY = 0.45 + sin(spin) * 0.28
+		local nA, nB = helixA[i], helixB[i]
+		nA.CFrame = cfNew(basePos + rightVec * offX + upVec * offY)
+		nB.CFrame = cfNew(basePos - rightVec * offX + upVec * (0.90 - offY))
+		nA.Color, nB.Color = brightCol, col
+		nA.Transparency, nB.Transparency = tr, tr
+	end
+
+	local outerRad = (isSnapping and 2.10 or 2.75) + pulse * 0.14
+	local innerRad = outerRad * 0.62
+	local baseAngle = now * (isSnapping and 3.8 or 1.25)
+
+	endMarker.Size = v3(0.06, innerRad * 1.4, innerRad * 1.4)
+	endMarker.CFrame = cfNew(endPos + v3(0, 0.02, 0)) * ROT_Z90
+	endMarker.Color, endMarker.Transparency = col, 0.65 - pulse * 0.18
+
+	local pillarH = isSnapping and 6.4 or 5.0
+	holoPillar.Size = v3(pillarH, outerRad * 1.85, outerRad * 1.85)
+	holoPillar.CFrame = cfNew(endPos + v3(0, pillarH * 0.5, 0)) * ROT_Z90
+	holoPillar.Color, holoPillar.Transparency = col, isSnapping and 0.42 or 0.68
+
+	local scanY = 0.25 + (0.5 + 0.5 * sin(now * (isSnapping and 7.5 or 3.0))) * (pillarH - 0.5)
+	scanRing.Size = v3(0.08, outerRad * 1.92, outerRad * 1.92)
+	scanRing.CFrame = cfNew(endPos + v3(0, scanY, 0)) * ROT_Z90
+	scanRing.Color, scanRing.Transparency = brightCol, 0.22
+
+	local outerCenter = endPos + v3(0, 0.07, 0)
+	for i = 1, OUTER_SEGS do
+		local ang = baseAngle + (i - 1) * (pi * 2 / OUTER_SEGS)
+		local seg = outerRing[i]
+		seg.Size = v3(0.12, 0.09, outerRad * 0.45)
+		seg.CFrame = cfLook(outerCenter + v3(cos(ang) * outerRad, 0, sin(ang) * outerRad), outerCenter) * ROT_Y90
+		seg.Color, seg.Transparency = col, 0.14
+	end
+
+	local innerCenter = endPos + v3(0, 0.16, 0)
+	for i = 1, INNER_SEGS do
+		local ang = -baseAngle * 1.45 + (i - 1) * (pi * 2 / INNER_SEGS)
+		local seg = innerRing[i]
+		seg.Size = v3(0.09, 0.08, innerRad * 0.52)
+		seg.CFrame = cfLook(innerCenter + v3(cos(ang) * innerRad, 0, sin(ang) * innerRad), innerCenter) * ROT_Y90
+		seg.Color, seg.Transparency = brightCol, 0.18
+	end
+
+	local tickRad = outerRad + (isSnapping and 0.12 or 0.48)
+	local tickCenter = endPos + v3(0, 0.09, 0)
+	for i = 1, 4 do
+		local ang = -baseAngle * 0.55 + (i - 1) * (pi * 0.5)
+		local tk = crossTicks[i]
+		tk.Size = v3(0.14, 0.11, isSnapping and 1.25 or 0.95)
+		tk.CFrame = cfLook(tickCenter + v3(cos(ang) * tickRad, 0, sin(ang) * tickRad), tickCenter)
+		tk.Color, tk.Transparency = brightCol, 0.10
+	end
+
+	local orbitRad = outerRad * 1.08
+	local orbitSpeed = isSnapping and 4.5 or 1.8
+	for i = 1, ORBIT_COUNT do
+		local ang = now * orbitSpeed + (i - 1) * (pi * 0.5)
+		local bobY = 2.4 + sin(now * 4 + i * 1.5) * 0.45
+		local sh = orbitShards[i]
+		sh.CFrame = cfNew(endPos + v3(cos(ang) * orbitRad, bobY, sin(ang) * orbitRad)) * cfAng(now * 2.5, ang, rad(45))
+		sh.Color, sh.Transparency = brightCol, 0.15
+	end
+end)
+
+local function triggerSnap(animTrack)
+	if not isActiveChance then
+		return
+	end
+	clearConns(loopConns)
+	tracker.target = nil
+	tracker.lastPos = nil
+	tracker.vel = Vector3.zero
+	tracker.coherence = 1
+	tracker.valid = false
+	isSnapping = true
+
+	local startTime, snapActive, spinAngle = clock(), false, 0
+	local function stop()
+		isSnapping = false
+		restoreAutoRotate()
+		clearConns(loopConns)
+	end
+
+	loopConns[1] = RunService.Heartbeat:Connect(function(dt)
+		if not (env.ShootAimHelper and isActiveChance) then
+			return stop()
+		end
+		local char = LocalPlayer.Character
+		local hrp, cam = char and char:FindFirstChild("HumanoidRootPart"), workspace.CurrentCamera
+		if not (hrp and cam) then
+			return stop()
+		end
+		local elapsed, delayT = clock() - startTime, env.SnapDelayTime
+		if elapsed > delayT + env.SnapHoldTime or (elapsed > delayT + 0.1 and not animTrack.IsPlaying) then
+			return stop()
+		end
+		local tModel, tHrp, tHum = getClosestKiller(hrp, 125)
+		if not tHrp then
+			tracker.valid = false
+			return
+		end
+		updatePrediction(hrp, tModel, tHrp, tHum, dt)
+		if env.Mode360 and elapsed < delayT then
+			spinAngle = clamp(elapsed / delayT, 0, 1) * (pi * 2)
+			applySnap(hrp, nil, tracker.predPos, spinAngle)
+		elseif elapsed >= delayT then
+			snapActive = true
+			if tracker.valid then
+				applySnap(hrp, cam, tracker.predPos, 0)
+			end
+		end
+	end)
+
+	loopConns[2] = RunService.RenderStepped:Connect(function()
+		if not (tracker.valid and isActiveChance) then
+			return
+		end
+		local char = LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if not hrp then
+			return
+		end
+		if snapActive then
+			applySnap(hrp, workspace.CurrentCamera, tracker.predPos, 0)
+		elseif env.Mode360 and spinAngle > 0 then
+			applySnap(hrp, nil, tracker.predPos, spinAngle)
+		end
+	end)
+end
+
+local animConn
+local function hookHum()
+	if animConn and animConn.Connected then
+		animConn:Disconnect()
+	end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local animator = hum and hum:FindFirstChildOfClass("Animator") or hum
+	if not animator then
+		return
+	end
+	isActiveChance = isChanceSurvivor()
+	sg.Enabled, lastRoleCheck = isActiveChance, clock()
+	animConn = animator.AnimationPlayed:Connect(function(track)
+		if not (env.ShootAimHelper and track.Animation) then
+			return
+		end
+		if not isChanceSurvivor() then
+			return
+		end
+		local normId = normalizeAnimId(track.Animation.AnimationId)
+		if (normId and aimGunAnims[normId])
+			or track.Animation.Name:lower():find("aimgun", 1, true)
+			or track.Name:lower():find("aimgun", 1, true) then
+			triggerSnap(track)
+		end
+	end)
+	conns[#conns + 1] = animConn
+end
+
+hookHum()
+conns[#conns + 1] = LocalPlayer.CharacterAdded:Connect(function()
+	task.wait(1)
+	if env.ShootAimHelper then
+		hookHum()
+	end
+end)
+
+conns[#conns + 1] = LocalPlayer.CharacterRemoving:Connect(function()
+	isSnapping, isActiveChance, sg.Enabled = false, false, false
+	restoreAutoRotate()
+	hideIndicator()
+	clearConns(loopConns)
+	if animConn and animConn.Connected then
+		animConn:Disconnect()
+	end
+end)
